@@ -1,21 +1,15 @@
 // 存储键与接口路径统一来自 shared/frontend.js 注入的 NAV（见 admin.html）
 
-// KV 不可达时的兜底列表：若后台加载失败且用户直接编辑，getLinks() 为空数组会导致
-// 保存时用「仅含新增项」的列表覆盖云端全部数据。此处返回默认值可避免该数据丢失路径
-var DEFAULT_LINKS = [
-    { id: '1', name: '临渊羡鱼博客', url: 'https://blog.fnosi.top', fallback: '临', status: 'active' },
-    { id: '2', name: '临渊羡鱼图床', url: 'https://imge.fnosi.top', fallback: '图', status: 'active' },
-    { id: '3', name: '文件快递柜', url: 'https://file.fnosi.top', fallback: '📁', status: 'active' },
-    { id: '4', name: '飞牛NAS', url: 'https://fnos.fnosi.top', fallback: '🐮', status: 'active' },
-    { id: '5', name: '临渊羡鱼资源站', url: 'https://list.fnosi.top', fallback: '📦', status: 'active' },
-    { id: '6', name: '临渊羡鱼标签页', url: 'https://tab.fnosi.top', fallback: '🏷️', status: 'active' }
-];
+// 默认数据统一来自 shared/core.js（经 scripts/build.js 注入为 NAV.defaults），不再本地抄副本。
+// 为何需要：若后台加载失败且用户直接编辑，getLinks() 返回空数组会导致保存时
+// 用「仅含新增项」的列表覆盖云端全部数据。回退默认值可避掉该数据丢失路径。
+function defaultLinks() {
+    return (NAV.defaults && Array.isArray(NAV.defaults.links)) ? NAV.defaults.links : [];
+}
 
-var DEFAULT_SETTINGS = {
-    title: '🌾 友邻聚落',
-    subtitle: '临渊羡鱼 · 且行且歌',
-    startDate: '2025-12-01 00:00:00'
-};
+function defaultSettings() {
+    return (NAV.defaults && NAV.defaults.settings) || { title: '', subtitle: '', startDate: '' };
+}
 
 // ========== DOM 与工具 ==========
 function $(id) { return document.getElementById(id); }
@@ -44,7 +38,7 @@ function generateId() {
 // ========== 本地数据 ==========
 function getLinks() {
     var links = readJSON(NAV.storage.links, null);
-    return Array.isArray(links) ? links : DEFAULT_LINKS.slice();
+    return Array.isArray(links) ? links : defaultLinks().slice();
 }
 
 function saveLinksLocal(links) {
@@ -55,7 +49,7 @@ function saveLinksLocal(links) {
 }
 
 function getSettings() {
-    return Object.assign({}, DEFAULT_SETTINGS, readJSON(NAV.storage.settings, null) || {});
+    return Object.assign({}, defaultSettings(), readJSON(NAV.storage.settings, null) || {});
 }
 
 function saveSettingsLocal(settings) { writeJSON(NAV.storage.settings, settings); }

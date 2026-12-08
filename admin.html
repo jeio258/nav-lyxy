@@ -528,6 +528,7 @@
 
     <script>
 /* @inject:frontend-common —— 由 scripts/build.js 从 shared/frontend.js 注入，勿手改 */
+var __NAV_DEFAULTS__ = {"links":[{"id":"1","name":"临渊羡鱼博客","url":"https://blog.fnosi.top","fallback":"临","status":"active"},{"id":"2","name":"临渊羡鱼图床","url":"https://imge.fnosi.top","fallback":"图","status":"active"},{"id":"3","name":"文件快递柜","url":"https://file.fnosi.top","fallback":"📁","status":"active"},{"id":"4","name":"飞牛NAS","url":"https://fnos.fnosi.top","fallback":"🐮","status":"active"},{"id":"5","name":"临渊羡鱼资源站","url":"https://list.fnosi.top","fallback":"📦","status":"active"},{"id":"6","name":"临渊羡鱼标签页","url":"https://tab.fnosi.top","fallback":"🏷️","status":"active"}],"settings":{"title":"🌾 友邻聚落","subtitle":"临渊羡鱼 · 且行且歌","startDate":"2025-12-01 00:00:00"}};
 // ===== 浏览器端公共层（唯一来源）=====
 // 本文件不直接部署；由 scripts/build.js 注入到 index.html / admin.html 的
 // <script> 中（注入区标记 @inject:frontend-common）。admin.js 作为外部脚本
@@ -538,6 +539,11 @@
 // 外链脚本会延迟执行导致主题闪白；内联且被两页共享源码可兼顾一致性与速度。
 
 var NAV = {
+  // 默认数据：由 scripts/build.js 从 shared/core.js 提取并前置注入，
+  // 避免前后端各写一份副本（曾经 core.js / admin.js 各有一份，改一处漏一处）
+  defaults: (typeof __NAV_DEFAULTS__ !== 'undefined')
+    ? __NAV_DEFAULTS__
+    : { links: [], settings: { title: '', subtitle: '', startDate: '' } },
   // 存储键：前端各页面与后台必须一致，集中定义避免「改一处漏一处」
   storage: {
     token: 'admin_token',

@@ -8,6 +8,11 @@
 // 外链脚本会延迟执行导致主题闪白；内联且被两页共享源码可兼顾一致性与速度。
 
 var NAV = {
+  // 默认数据：由 scripts/build.js 从 shared/core.js 提取并前置注入，
+  // 避免前后端各写一份副本（曾经 core.js / admin.js 各有一份，改一处漏一处）
+  defaults: (typeof __NAV_DEFAULTS__ !== 'undefined')
+    ? __NAV_DEFAULTS__
+    : { links: [], settings: { title: '', subtitle: '', startDate: '' } },
   // 存储键：前端各页面与后台必须一致，集中定义避免「改一处漏一处」
   storage: {
     token: 'admin_token',

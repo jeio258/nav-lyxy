@@ -1,5 +1,5 @@
 // EdgeOne Makers Edge Function —— 路由 /api/*
-// EdgeOne 单文件函数不支持 import，故 shared/{core,storage,api}.js 去模块语法后内联于此。
+// EdgeOne 单文件函数不支持 import，故 shared/{core,storage,cache,api}.js 去模块语法后内联于此。
 // 本文件由 scripts/build.js 生成，请勿手改；修改源后运行：node scripts/build.js
 
 // ===== 平台无关核心逻辑（唯一来源）=====
@@ -150,11 +150,11 @@ const DEFAULT_SETTINGS = {
 };
 
 // ===== 统一存储抽象（唯一来源，三平台共用）=====
-// 固定优先级：Cloudflare/EdgeOne KV → ESA Blob（binding）→ EdgeOne Blob（SDK）
-// 与 OpenList-Worker 的 auto 探测同思路，但这里不做成可配置项，避免环境变量膨胀。
+// 固定优先级：KV（Cloudflare / EdgeOne）→ ESA Blob（binding）→ EdgeOne Blob（SDK）
+// 不做成可配置项：优先级本身就是契约，避免环境变量膨胀与配置漂移。
 //
-// 为什么必须做接口校验（isKvLike / isBlobLike）：环境变量可能只是「绑定名」字符串，
-// 直接当绑定用会得到 "xxx.get is not a function"。属性访问包 try 是为了防御异常 getter。
+// 为什么必须做接口校验（isKvLike / isBlobLike）：绑定可能被误配成「绑定名字符串」，
+// 直接当对象用会得到 "xxx.get is not a function"。属性访问包 try 是为了防御异常 getter。
 
 function hasMethod(obj, name) {
   try {
@@ -164,6 +164,7 @@ function hasMethod(obj, name) {
   }
 }
 
+// KV 必须有 get + put
 function isKvLike(x) {
   return hasMethod(x, 'get') && hasMethod(x, 'put');
 }
@@ -173,58 +174,50 @@ function isBlobLike(x) {
   return hasMethod(x, 'get') && (hasMethod(x, 'put') || hasMethod(x, 'set'));
 }
 
+// 各来源形态：只报形态不回报值，供 /api/health 逐项诊断
+function shapeOf(value, predicate) {
+  if (value == null) return 'absent';
+  try {
+    return predicate(value) ? 'object' : 'not-usable';
+  } catch (e) {
+    return 'throw';
+  }
+}
+
+// EdgeOne 的绑定注入为全局变量，Cloudflare 走 env
+function globalValue(name) {
+  try {
+    return typeof globalThis[name] === 'undefined' ? undefined : globalThis[name];
+  } catch (e) {
+    return undefined;
+  }
+}
+
 function firstValid(candidates, predicate) {
   for (const c of candidates) {
     try {
       if (predicate(c)) return c;
-    } catch (e) { /* 跳过 */ }
+    } catch (e) { /* 跳过不可用候选 */ }
   }
   return null;
 }
 
-// ===== 驱动 1：KV =====
-// Cloudflare: env.NAV_LINKS（binding）；EdgeOne: 绑定变量名注入的全局 NAV_LINKS
-function getKvBinding(context) {
-  const env = (context && context.env) || {};
-  const candidates = [env.NAV_LINKS];
+// ===== 驱动 3 的加载器：EdgeOne Blob SDK =====
+// 变量形式动态 import：让打包器无法静态解析，从而不在 Cloudflare 构建期报错。
+// Cloudflare 没有这个包 → 运行时 import 失败 → 返回 null 降级；EdgeOne 有则正常使用。
+// (scripts/build.js 生成 EdgeOne 产物时会把它替换成字符串形式，以便其构建器安装依赖)
+async function loadEdgeOneBlob() {
   try {
-    if (typeof NAV_LINKS !== 'undefined') candidates.push(NAV_LINKS);
-  } catch (e) { /* 全局未声明 */ }
-  return firstValid(candidates, isKvLike);
-}
-
-// 保留旧的导出名，health 端点与外部排查仍在用
-function getKV(context) {
-  return getKvBinding(context);
-}
-
-// ===== 驱动 2：ESA Blob（阿里云边缘加速，binding 形态）=====
-function getEsaBlobBinding(context) {
-  const env = (context && context.env) || {};
-  const candidates = [env.ESA_BLOB];
-  try {
-    if (typeof ESA_BLOB !== 'undefined') candidates.push(ESA_BLOB);
-  } catch (e) { /* 全局未声明 */ }
-  return firstValid(candidates, isBlobLike);
-}
-
-// ===== 驱动 3：EdgeOne Blob（腾讯云，SDK 形态）=====
-// 动态 import：Cloudflare 上没有这个包，静态导入会导致打包失败。
-// EdgeOne 运行时若不支持解析 npm 包，这里同样失败并降级 —— 属预期行为。
-async function getEdgeOneBlobStore(namespace) {
-  try {
-    // 用变量形式做动态 import：让打包器无法静态解析，从而不在 Cloudflare 构建期报错。
-    // Cloudflare 没有这个包 → 运行时 import 失败 → catch 降级；EdgeOne 有则正常使用。
     const mod = await import('@edgeone/pages-blob');
     if (!mod || typeof mod.getStore !== 'function') return null;
-    const store = mod.getStore(namespace || 'default');
+    const store = mod.getStore('default');
     return isBlobLike(store) ? store : null;
   } catch (e) {
     return null;
   }
 }
 
-// ===== 统一适配层：对外只有 get / put / delete / driver =====
+// ===== 适配层：对外只有 get / put / delete / driver =====
 function wrapKv(kv) {
   return {
     driver: 'kv',
@@ -248,14 +241,13 @@ function wrapEsaBlob(blob) {
       const obj = await blob.get(key);
       if (!obj) return null;
       // ESA Blob 返回对象，需 .text()；若已是字符串则直接用
-      if (typeof obj.text === 'function') return await obj.text();
-      return String(obj);
+      return typeof obj.text === 'function' ? await obj.text() : String(obj);
     },
     async put(key, value) {
       await blob.put(key, value);
     },
     async delete(key) {
-      await blob.delete(key);
+      if (hasMethod(blob, 'delete')) await blob.delete(key);
     }
   };
 }
@@ -274,23 +266,97 @@ function wrapEdgeOneBlob(store) {
       else await store.put(key, value);
     },
     async delete(key) {
-      await store.delete(key);
+      if (hasMethod(store, 'delete')) await store.delete(key);
     }
   };
 }
 
-// ===== 对外入口：按固定优先级探测，全不可用时返回 null =====
+// ===== 唯一探测入口：store + 各来源形态 =====
+// getStore 与 health 诊断共用同一次探测，避免两处各写一套判断（曾经有三份近似实现）
+async function probeStorage(context) {
+  const env = (context && context.env) || {};
+  const globalKv = globalValue('NAV_LINKS');
+  const globalEsa = globalValue('ESA_BLOB');
+
+  const sources = {
+    envNAV_LINKS: shapeOf(env.NAV_LINKS, isKvLike),
+    globalNAV_LINKS: globalKv === undefined ? 'undefined' : shapeOf(globalKv, isKvLike),
+    envESA_BLOB: shapeOf(env.ESA_BLOB, isBlobLike),
+    globalESA_BLOB: globalEsa === undefined ? 'undefined' : shapeOf(globalEsa, isBlobLike)
+  };
+
+  const kv = firstValid([env.NAV_LINKS, globalKv], isKvLike);
+  if (kv) return { store: wrapKv(kv), sources };
+
+  const esa = firstValid([env.ESA_BLOB, globalEsa], isBlobLike);
+  if (esa) return { store: wrapEsaBlob(esa), sources };
+
+  const eo = await loadEdgeOneBlob();
+  return { store: eo ? wrapEdgeOneBlob(eo) : null, sources };
+}
+
+// 业务侧只需 store；探测细节由 probeStorage 提供
 async function getStore(context) {
-  const kv = getKvBinding(context);
-  if (kv) return wrapKv(kv);
+  const { store } = await probeStorage(context);
+  return store;
+}
 
-  const esa = getEsaBlobBinding(context);
-  if (esa) return wrapEsaBlob(esa);
+// ===== 边缘缓存原语（唯一实现，静态资源与 API 共用）=====
+// Cloudflare Pages 高级模式下所有请求经 Worker 出，平台不会自动缓存 Worker 响应，
+// 必须显式 cache.put。EdgeOne 的静态资源由平台托管、不经过函数，故只对 API 生效。
+//
+// key 规范化：统一忽略 query。好处是写入与清除必然命中同一个 key，
+// 也不会因 ?t=xxx 之类的时间戳参数产生缓存碎片。
 
-  const eo = await getEdgeOneBlobStore();
-  if (eo) return wrapEdgeOneBlob(eo);
+const CACHE_TTL = {
+  page: 60,   // HTML 含注入的实时数据，短缓存
+  asset: 300, // JS/CSS/字体，无内容哈希，5 分钟
+  api: 60     // API 响应，后台写入时主动清除
+};
 
-  return null;
+// 运行时可能没有 caches（本地 miniflare、Node 测试），统一在此兜底
+function cacheStore() {
+  try {
+    return typeof caches !== 'undefined' && caches.default ? caches.default : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function cacheKey(url) {
+  const u = new URL(url);
+  u.search = '';
+  return new Request(u.toString(), { method: 'GET' });
+}
+
+async function readCache(key) {
+  const cache = cacheStore();
+  if (!cache) return null;
+  try {
+    return await cache.match(key);
+  } catch (e) {
+    return null;
+  }
+}
+
+// 写入：由调用方提供已定好 Cache-Control 的响应，避免不同场景互相覆盖语义
+async function storeCache(key, response) {
+  const cache = cacheStore();
+  if (!cache) return;
+  try {
+    await cache.put(key, response);
+  } catch (e) { /* 缓存失败不影响响应 */ }
+}
+
+// 批量清除：接受 URL 数组，逐项转换成同样的 key
+async function purgeCache(urls) {
+  const cache = cacheStore();
+  if (!cache) return;
+  for (const url of urls) {
+    try {
+      await cache.delete(cacheKey(url));
+    } catch (e) { /* 清除失败交给 TTL 兜底 */ }
+  }
 }
 
 // ===== 平台无关业务内核（唯一来源）=====
@@ -298,6 +364,7 @@ async function getStore(context) {
 // EdgeOne：scripts/build.js 去掉模块语法后内联进 edge-functions/api/[[default]].js。
 // 约定：所有端点与工具函数统一收 (context) => Response，context = { request, env }。
 // 修改后必须运行：node scripts/build.js
+
 
 
 
@@ -319,68 +386,41 @@ function json(data, status = 200, extraHeaders) {
   });
 }
 
-// ===== 边缘缓存 =====
-// API 响应进 Worker 内部缓存（caches.default），避免每次回源读存储：
-// EdgeOne Blob 缓存未命中时回源约 1.3s，命中约 0.2s。后台写入时主动清除。
+// ===== 边缘缓存包装 =====
+// 存储侧的代价：EdgeOne Blob 缓存未命中要回源中心存储（实测 ~1.3s），命中 ~0.2s。
+// 故 API 响应也进 Worker 内部缓存，后台写入时主动清除。
 //
-// 两个响应头必须分开设：
-// - 给 cache.put 的副本：s-maxage=60（Cache API 要求有 s-maxage/max-age 才会存）
-// - 返回给客户端的：no-store（禁止 CDN 与浏览器缓存）
-//   否则 Cloudflare 面板的 Browser Cache TTL 会把整个响应缓到 CDN 层，
-//   后续请求根本不进 Worker，后台改数据后看不到（实测被覆盖成 max-age=14400）。
-const EDGE_CACHE_TTL = 60;
-
-function edgeCache() {
-  try {
-    return typeof caches !== 'undefined' && caches.default ? caches.default : null;
-  } catch (e) {
-    return null;
-  }
-}
-
-// 规范化 key：忽略 query，保证 GET 读取与 PUT 清除命中同一个 key
-function edgeCacheKey(request) {
-  const url = new URL(request.url);
-  url.search = '';
-  return new Request(url.toString(), { method: 'GET' });
-}
-
-// 读成 ArrayBuffer 再重建两份响应：缓存体与客户端体各自独立，避免流被消费
-function rebuild(body, headers, cacheControl, marker) {
+// 两个 Cache-Control 必须分开设：
+// - 存入 Cache API 的副本：s-maxage（Cache API 要求有该头才肯存）
+// - 返回客户端的：no-store（否则 CDN 会把整个响应缓存住，后续请求不进 Worker）
+function withNoStore(body, headers, marker) {
   const r = new Response(body, { status: 200, headers: new Headers(headers) });
-  r.headers.set('Cache-Control', cacheControl);
+  r.headers.set('Cache-Control', 'no-store');
   if (marker) r.headers.set('X-Edge-Cache', marker);
   return r;
 }
 
 async function withEdgeCache(request, build) {
-  const cache = edgeCache();
-  if (!cache) return build();
-  const key = edgeCacheKey(request);
-  try {
-    const hit = await cache.match(key);
-    if (hit) {
-      const body = await hit.arrayBuffer();
-      return rebuild(body, hit.headers, 'no-store', 'HIT');
-    }
-  } catch (e) { /* 缓存查询失败不影响主流程 */ }
+  const key = cacheKey(request.url);
+  const hit = await readCache(key);
+  if (hit) return withNoStore(await hit.arrayBuffer(), hit.headers, 'HIT');
+
   const resp = await build();
   if (resp.status !== 200) return resp;
-  try {
-    const body = await resp.arrayBuffer();
-    await cache.put(key, rebuild(body, resp.headers, 's-maxage=' + EDGE_CACHE_TTL));
-    return rebuild(body, resp.headers, 'no-store', 'MISS');
-  } catch (e) {
-    return resp;
-  }
+
+  const body = await resp.arrayBuffer();
+  const forStore = new Response(body, { status: 200, headers: new Headers(resp.headers) });
+  forStore.headers.set('Cache-Control', 's-maxage=' + CACHE_TTL.api);
+  await storeCache(key, forStore);
+  return withNoStore(body, resp.headers, 'MISS');
 }
 
-async function purgeEdgeCache(request) {
-  const cache = edgeCache();
-  if (!cache) return;
-  try {
-    await cache.delete(edgeCacheKey(request));
-  } catch (e) { /* 清除失败交给 TTL 兜底 */ }
+// 后台写入后要同时清：接口自身的缓存 + HTML 缓存。
+// HTML 里注入了 __BOOT__（首屏数据），不清的话前端优先用旧注入值，
+// 会出现「接口已更新、页面仍显示旧数据」的不一致。
+function purgeTargets(request) {
+  const url = new URL(request.url);
+  return [url.origin + url.pathname, url.origin + '/', url.origin + '/index.html'];
 }
 
 // 业务异常：status 决定 HTTP 状态码；非本类的异常一律按 500 处理
@@ -389,10 +429,6 @@ class ApiError extends Error {
     super(message);
     this.status = status;
   }
-}
-
-function hasKvMethods(value) {
-  return !!value && typeof value.get === 'function' && typeof value.put === 'function';
 }
 
 // 登录限流的键：只认平台注入的真实客户端 IP。
@@ -477,40 +513,18 @@ async function writeStore(context, key, value) {
 }
 
 // ===== 端点 =====
-// 存储形态探测：把三种可能来源的形态逐项报告，便于一眼看出卡在哪
-function storageSources(context) {
-  const env = (context && context.env) || {};
-  const shape = (v, predicate) => {
-    if (v == null) return 'absent';
-    try { return predicate(v) ? 'object' : 'not-usable'; } catch (e) { return 'throw'; }
-  };
-  const isBlob = (x) => hasKvMethods(x) || (x && typeof x.get === 'function');
-  const globalOr = (name) => {
-    try {
-      return typeof globalThis[name] === 'undefined' ? 'undefined' : shape(globalThis[name], isBlob);
-    } catch (e) { return 'throw'; }
-  };
-  return {
-    envNAV_LINKS: shape(env.NAV_LINKS, hasKvMethods),
-    globalNAV_LINKS: globalOr('NAV_LINKS'),
-    envESA_BLOB: shape(env.ESA_BLOB, isBlob),
-    globalESA_BLOB: globalOr('ESA_BLOB')
-  };
-}
-
+// 存储形态探测由 shared/storage.js 的 probeStorage 统一给出（getStore 与诊断共用同一实现）
 async function handleHealth(context) {
   const env = (context && context.env) || {};
-  const store = await getStore(context);
+  const { store, sources } = await probeStorage(context);
   const diagnostics = {
     // 平台标识由入口注入（cloudflare / edgeone），便于确认部署形态
     runtime: (context && context.runtime) || 'unknown',
     // 实际生效的存储后端：kv / esa-blob / edgeone-blob / null
     storageDriver: store ? store.driver : null,
     storageBound: !!store,
-    // 兼容旧字段
-    kvBound: !!store && store.driver === 'kv',
     // 各来源形态（不回显值）
-    storageSources: storageSources(context),
+    storageSources: sources,
     // 环境变量是否就位（只报有无）
     envs: {
       ADMIN_USERNAME: !!env.ADMIN_USERNAME,
@@ -524,21 +538,15 @@ async function handleHealth(context) {
   if (store) {
     try {
       const probe = await store.get('__health_probe__');
-      const probeValue = probe === null ? 'null' : String(probe).substring(0, 40);
       diagnostics.storageReadable = true;
-      diagnostics.storageProbeValue = probeValue;
-      // 旧字段：仅 KV 驱动下回报，避免其他后端冒充 KV
-      if (store.driver === 'kv') {
-        diagnostics.kvReadable = true;
-        diagnostics.kvProbeValue = probeValue;
-      }
+      diagnostics.storageProbeValue = probe === null ? 'null' : String(probe).substring(0, 40);
     } catch (e) {
       diagnostics.storageReadable = false;
       diagnostics.storageReadError = e.message;
     }
   }
 
-  return json(Object.assign({ status: 'ok', timestamp: new Date().toISOString(), kv: !!store }, diagnostics));
+  return json(Object.assign({ status: 'ok', timestamp: new Date().toISOString() }, diagnostics));
 }
 
 async function handleLogin(context) {
@@ -575,7 +583,7 @@ async function handlePutLinks(context) {
   const result = validateLinks(body && body.links);
   if (result.error) return json({ error: result.error }, 400);
   await writeStore(context, 'links', result.links);
-  await purgeEdgeCache(context.request);
+  await purgeCache(purgeTargets(context.request));
   return json({ success: true, message: '链接已保存', count: result.links.length });
 }
 
@@ -591,7 +599,7 @@ async function handlePutSettings(context) {
   const settings = body && body.settings;
   if (!settings || typeof settings !== 'object') return json({ error: '无效的数据格式' }, 400);
   await writeStore(context, 'settings', sanitizeSettings(settings));
-  await purgeEdgeCache(context.request);
+  await purgeCache(purgeTargets(context.request));
   return json({ success: true, message: '设置已保存' });
 }
 

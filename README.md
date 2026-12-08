@@ -47,7 +47,8 @@ nav-iyqi/
 │
 ├── shared/                             # 【唯一来源】三平台共用
 │   ├── core.js                         #   工具内核：JWT / 字段校验 / 默认数据
-│   ├── storage.js                      #   存储抽象：KV / ESA Blob / EdgeOne Blob 自动探测
+│   ├── storage.js                      #   存储抽象：KV / ESA Blob / EdgeOne Blob 统一探测
+│   ├── cache.js                        #   边缘缓存原语：静态资源与 API 响应共用
 │   ├── api.js                          #   业务内核：路由表 + 7 个端点 + 统一错误处理
 │   └── frontend.js                     #   前端公共层：存储键 / 接口路径 / 主题
 │
@@ -70,9 +71,10 @@ nav-iyqi/
 |---|---|---|
 | **业务内核** | `shared/api.js` | ✅ 完全同一份（路由/端点/限流/错误） |
 | **工具内核** | `shared/core.js` | ✅ 完全同一份（JWT/校验/默认数据） |
-| **存储抽象** | `shared/storage.js` | ✅ 完全同一份（KV / Blob 三驱动 + 降级） |
+| **存储抽象** | `shared/storage.js` | ✅ 完全同一份（三驱动 + 统一探测 + 降级） |
+| **缓存原语** | `shared/cache.js` | ✅ 完全同一份（静态资源与 API 共用同一套 key/读写） |
 | **平台入口** | `_worker.js`（Cloudflare）<br>`edge-functions/api/[[default]].js`（EdgeOne） | ❌ 各一份薄适配 |
-| **平台独有** | 边缘缓存 / HTML 首屏注入 / CSP（仅 Cloudflare） | EdgeOne 静态由平台托管 |
+| **平台独有** | HTML 首屏注入 / CSP（仅 Cloudflare） | EdgeOne 静态由平台托管，函数只接 `/api/*` |
 
 ### 只有两处是「生成产物」
 
@@ -282,17 +284,19 @@ EdgeOne 部署的完整返回示例：
 ```json
 {
   "status": "ok",
-  "kv": true,
-  "kvBound": true,
-  "kvSources": {
+  "runtime": "edgeone",
+  "storageDriver": "kv",
+  "storageBound": true,
+  "storageReadable": true,
+  "storageProbeValue": "null",
+  "storageSources": {
+    "envNAV_LINKS": "absent",
     "globalNAV_LINKS": "object",
-    "contextEnvNAV_LINKS": "absent"
+    "envESA_BLOB": "absent",
+    "globalESA_BLOB": "undefined"
   },
   "envs": { "ADMIN_USERNAME": true, "ADMIN_PASSWORD": true, "JWT_SECRET": true },
-  "kvReadable": true,
-  "kvProbeValue": "null",
-  "expectedBindingName": "NAV_LINKS",
-  "runtime": "edgeone"
+  "expectedBindingName": "NAV_LINKS（KV）／ ESA_BLOB（阿里云 Blob）"
 }
 ```
 
@@ -300,16 +304,18 @@ EdgeOne 部署的完整返回示例：
 
 | 字段 | 含义 |
 |------|------|
-| `kv` / `kvBound` | 是否成功取得 KV 对象（`true` 即绑定成功） |
-| `kvSources.globalNAV_LINKS` | 全局变量形态状态：`object` 可用 / `undefined` 未注入 / `throw` 异常 |
-| `kvSources.contextEnvNAV_LINKS` | `context.env` 形态状态：`object` / `absent` 无此变量 / `not-kv` 有值但不是 KV 对象 |
-| `kvReadable` | 实际读一次的结果，验证读写权限 |
-| `kvProbeValue` | 探测键的值，`null` 表示键不存在（正常，不代表绑定失败） |
+| `storageDriver` | 实际生效的后端：`kv` / `esa-blob` / `edgeone-blob` / `null` |
+| `storageBound` | 是否成功取得可用的存储对象 |
+| `storageReadable` | 实际读一次的结果，验证读写权限 |
+| `storageProbeValue` | 探测键的值，`null` 表示键不存在（正常，不代表绑定失败） |
+| `storageSources.envNAV_LINKS` | `context.env.NAV_LINKS` 形态：`object` / `absent` / `not-usable` / `throw` |
+| `storageSources.globalNAV_LINKS` | 全局变量形态：同上，另加 `undefined`（未声明） |
+| `storageSources.envESA_BLOB` / `globalESA_BLOB` | 阿里云 Blob 绑定形态 |
 | `envs` | 三个环境变量是否就位（只报有无，不回显值） |
 | `expectedBindingName` | 控制台里应填的绑定变量名 |
 
-> **反直觉提醒**：`kvProbeValue: "null"` 只说明该探测键没有数据，
-> **不代表 KV 未绑定**。以 `kvBound` 与 `kvReadable` 为准。
+> **反直觉提醒**：`storageProbeValue: "null"` 只说明该探测键没有数据，
+> **不代表存储未绑定**。以 `storageDriver` 与 `storageReadable` 为准。
 
 ### 登录
 
@@ -406,19 +412,28 @@ curl -X PUT https://your-domain.com/api/links \
 
 ### 边缘缓存（API 层）
 
-`GET /api/links`、`GET /api/settings` 的响应会写入边缘缓存（Cache API），
-缓存 60 秒；后台 PUT 保存后立即清除对应缓存。
+缓存逻辑集中在 `shared/cache.js`，静态资源与 API 响应**共用同一套 key 构造与读写原语**。
+
+| 层级 | 缓存内容 | TTL | 写入方的 Cache-Control |
+|---|---|---|---|
+| **API** | `/api/links`、`/api/settings` | 60s | 客户端 `no-store`；缓存副本 `s-maxage=60` |
+| **HTML** | `/`、`/index.html`（含注入数据） | 60s | `public, max-age=60` |
+| **其他静态** | JS / CSS / 字体 | 300s | `public, max-age=300` |
 
 | 场景 | 行为 |
 |---|---|
 | 缓存命中 | 直接返回，**不读存储**（EdgeOne Blob 从 1.3s 降到 ~0.2s） |
 | 缓存未命中 | 读存储 → 写缓存 → 返回 |
-| 后台保存 | `PUT` 成功后清除缓存，下次请求立即拿到新数据 |
-| 浏览器侧 | `max-age=0` **不缓存**，避免改完数据后用户仍看旧值 60 秒 |
+| **后台保存** | `PUT` 成功后**同时清除**接口缓存 **与 HTML 缓存** |
+| 浏览器侧（API） | `no-store` 不缓存，避免改完数据后用户仍看旧值 |
 
-响应头 `X-Edge-Cache: HIT / MISS` 可直接判断是否命中。
+> **为什么必须连 HTML 一起清**：HTML 里注入了 `__BOOT__`（首屏数据），
+> 前端优先用它渲染。只清接口缓存的话，会出现「接口已是新数据、页面仍显示旧值」
+> 的不一致，用户会以为没保存成功。
 
-> 缓存 key 会忽略 query 参数，避免 `?t=xxx` 产生碎片、也保证 PUT 能清到 GET 的缓存。
+> 缓存 key 忽略 query 参数，避免 `?t=xxx` 产生碎片、也保证 PUT 能清到 GET 的缓存。
+
+响应头 `X-Edge-Cache: HIT / MISS` 可直接判断 API 是否命中。
 
 ### 如何确认当前用了哪个后端
 
@@ -461,7 +476,7 @@ npx wrangler dev --local     # Cloudflare Workers 形态
 ```
 
 > `--local` 下 wrangler 会提供**本地 KV 模拟**，读写与线上一致（启动后访问
-> `/api/health` 应看到 `"kvBound": true`）。
+> `/api/health` 应看到 `"storageDriver": "kv"`）。
 
 ### 修改代码后重新生成产物
 
@@ -549,16 +564,16 @@ JWT_SECRET=至少32位随机字符串
 访问 `你的域名/api/health`，重点看三个字段：
 
 ```json
-{ "kvBound": true, "kvReadable": true, "runtime": "edgeone" }
+{ "storageDriver": "kv", "storageReadable": true, "runtime": "edgeone" }
 ```
 
 | 字段 | 期望值 | 含义 |
 |------|--------|------|
-| `kvBound` | `true` | KV 绑定成功 |
-| `kvReadable` | `true` | 读写权限正常 |
+| `storageDriver` | `kv` / `edgeone-blob` / `esa-blob` | 实际生效的存储后端 |
+| `storageReadable` | `true` | 读写权限正常 |
 | `runtime` | `"edgeone"` | 确认跑的是 EdgeOne 版本 |
 
-再对照 `kvSources` 与 `envs`，可精确看出卡在哪一环（字段详解见
+再对照 `storageSources` 与 `envs`，可精确看出卡在哪一环（字段详解见
 [健康检查 / 部署自诊断](#健康检查--部署自诊断)）。
 
 最后做一次真实闭环：**登录后台 → 添加一个链接 → 保存**，
@@ -568,17 +583,18 @@ JWT_SECRET=至少32位随机字符串
 
 | 现象 | 原因 | 解决 |
 |------|------|------|
-| `kvSources` 两项都是 `undefined` / `absent` | 绑定未生效 | 步骤 2，变量名必须为 `NAV_LINKS` |
-| `kvSources.envNAV_LINKS: "absent"` 而 `globalNAV_LINKS` 也不是 `object` | 变量名对了但绑的不是 KV | 检查绑的是命名空间，不是其他资源 |
-| `kvBound: true` 但 `kvReadable: false` | 绑定成功但无读写权限 | 检查命名空间额度/权限 |
+| `storageSources` 各项都是 `undefined` / `absent` | 绑定未生效 | 步骤 2，变量名必须为 `NAV_LINKS` |
+| `storageSources.envNAV_LINKS: "absent"` 而 `globalNAV_LINKS` 也不是 `object` | 变量名对了但绑的不是 KV | 检查绑的是命名空间，不是其他资源 |
+| `storageBound: true` 但 `storageReadable: false` | 绑定成功但无读写权限 | 检查命名空间额度/权限 |
 | `envs` 中有 `false` | 环境变量缺失 | 步骤 3 补齐 |
 | 登录报「服务器未配置环境变量」 | 同上 | 同上 |
 | 保存报「KV 存储未绑定」 | 跑的是旧代码 | 控制台**重新部署**到最新提交 |
 | `/api/health` 返回 404 | 函数目录未被识别 | 确认仓库含 `edge-functions/api/[[default]].js`（含方括号）|
 | `/api/health` 返回站点首页 HTML | 函数未生效，请求被当作静态资源 | 同上；另确认 `edgeone.json` 的 `outputDirectory` 为 `./` |
-| `kvProbeValue: "null"` | **这不是错误** | 探测键无数据而已，看 `kvBound` 即可 |
+| `storageProbeValue: "null"` | **这不是错误** | 探测键无数据而已，看 `storageBound` 即可 |
 | 改了后端行为但线上无变化 | 忘记重新生成 EdgeOne 产物 | 本地 `npm run build` 后重新推送 |
-| 后台保存后首页不刷新 | 浏览器缓存 | 已用 `Cache-Control: no-store` + 更新戳，刷新一次即可 |
+| 后台保存后首页不刷新 | 旧版只清接口缓存、没清 HTML 缓存 | 已修复：`PUT` 同时清除接口与 HTML 缓存 |
+| 后台保存后仍看到旧数据（线上） | Cloudflare 面板 **Browser Cache TTL** 覆盖了 `no-store` | 面板 → Caching → Configuration → Browser Cache TTL → 改「Respect Existing Headers」 |
 
 ---
 
@@ -608,7 +624,7 @@ EdgeOne：控制台 → 存储 - KV → 命名空间详情 → 删除 `links` �
 **Q: EdgeOne 上控制台显示 KV 里没有数据，是不是没绑定成功？**
 
 A: **不是。**「KV 里没数据」与「KV 未绑定」是两件事。以 `/api/health` 的
-`kvBound` 与 `kvReadable` 为准——两者为 `true` 就说明绑定与读写都正常，
+`storageBound` 与 `storageReadable` 为准——两者为 `true` 就说明绑定与读写都正常，
 只是还没写入过数据（首次保存链接后才会出现 `links` / `settings` 键）。
 
 **Q: EdgeOne 后台保存链接报「KV 存储未绑定」，但 health 显示已绑定**
@@ -624,6 +640,55 @@ A: 不会。`_worker.js` 供 Cloudflare，`edge-functions/` 供 EdgeOne，
 ---
 
 ## 🔄 更新日志
+
+### v1.5.0 (2026-12) — 契约级重构
+
+**核心修复**
+
+- 🐛 **修复后台保存后首页仍显示旧数据**：原来 `PUT` 只清除接口缓存，HTML 里注入的
+  `__BOOT__` 仍是最长 60s 的旧值，而前端优先用它渲染 → 用户以为没保存成功。
+  现在 `PUT` 会**同时清除接口缓存与 HTML 缓存**。
+
+**结构统一（消除重复实现）**
+
+- ➕ 新增 `shared/cache.js`：静态资源与 API 响应共用同一套缓存原语
+  （`cacheStore` / `cacheKey` / `readCache` / `storeCache` / `purgeCache`）。
+  此前 `_worker.js` 与 `api.js` 各写一套 `caches.default` 逻辑。
+- 🔁 `shared/storage.js` 新增 `probeStorage()`：**唯一探测入口**，
+  `getStore()` 与 `/api/health` 诊断共用同一次探测。
+  此前 `api.js` 里另有一份 `hasKvMethods` + 一份 `storageSources` 手工拼装（三处近似判断）。
+- 🔁 `_worker.js` 的 `injectBoot` 改走 `getStore()`，不再直读 `env.NAV_LINKS`。
+  此前存储抽象在首屏注入处被绕过，绑定名一变就静默失效。
+- 🔁 默认数据只在 `shared/core.js` 定义一份：`scripts/build.js` 构建时提取为
+  `__NAV_DEFAULTS__` 注入前端，`admin.js` / `index.html` 不再各抄副本。
+
+**移除的废弃与冗余**
+
+- ❌ `storage.js` 的 `getKV` 导出（无任何调用方）
+- ❌ `api.js` 的 `hasKvMethods`（与 `storage.js` 的 `isKvLike` 重复）
+- ❌ `_worker.js` 的 `notFound()` 手写 JSON（改用 `api.js` 的 `json()`）
+- ❌ `BLOCKED_FILES` 里已不存在的 `/wrangler.workers.toml`
+- ❌ `index.html` 重复的 `// 3) 后台刷新` 注释
+- ❌ `/api/health` 的 `kv` / `kvBound` / `kvReadable` / `kvProbeValue` 兼容字段
+  —— **破坏性变更**，统一改用 `storageDriver` / `storageBound` / `storageReadable` / `storageProbeValue`
+
+**构建脚本**
+
+- `stripModuleSyntax` 支持跨行 `import`（原正则只匹配单行，脆弱）
+- 默认数据用 `import()` 读取 `core.js` 获得，不再正则解析源码
+- 拼接顺序：`core → storage → cache → api`
+
+**验证**
+
+| 项 | 结果 |
+|---|---|
+| 存储驱动单测（KV / ESA / EdgeOne / 优先级 / 误配跳过 / 全缺失） | 17/17 |
+| API 端点回归（7 端点 + 401/405/404 + OPTIONS + 安全拦截） | 16/16 |
+| EdgeOne 产物运行时（全局绑定形态） | 11/11 |
+| 前端功能（首页/主题/后台增删改/数据联动） | 16/16 |
+| 移动端（iPhone 14 / Pixel 7 / 无 JS） | 11/11 |
+| Cloudflare 打包 `--dry-run` | 通过 |
+| 构建幂等 | 通过 |
 
 ### v1.4.1 (2026-12)
 

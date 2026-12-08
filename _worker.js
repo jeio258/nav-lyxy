@@ -1,7 +1,9 @@
 // Cloudflare Pages 高级模式 Worker（薄入口）
 // 业务逻辑唯一来源：shared/api.js（平台无关）；本文件只做静态资源服务与绑定适配。
 // assets 绑定名：wrangler.toml 里是 STATIC，Pages 默认注入的是 ASSETS，两者都认。
-import { handleApi } from './shared/api.js';
+import { handleApi, json } from './shared/api.js';
+import { getStore } from './shared/storage.js';
+import { CACHE_TTL, cacheKey, readCache, storeCache } from './shared/cache.js';
 import { DEFAULT_LINKS, DEFAULT_SETTINGS } from './shared/core.js';
 
 const resolveAssets = (env) => env.STATIC || env.ASSETS;
@@ -12,7 +14,7 @@ const resolveAssets = (env) => env.STATIC || env.ASSETS;
 // 故在 Worker 层强制拦截（对 Pages 与 Workers 两种部署都生效）。
 const BLOCKED_PREFIXES = ['/shared/', '/scripts/', '/edge-functions/'];
 const BLOCKED_FILES = new Set([
-  '/_worker.js', '/wrangler.toml', '/wrangler.workers.toml', '/edgeone.json',
+  '/_worker.js', '/wrangler.toml', '/edgeone.json',
   '/package.json', '/package-lock.json', '/pnpm-lock.yaml',
   '/README.md', '/LICENSE', '/.gitignore', '/.assetsignore',
   '/nav-iyqi.log', '/.dev.vars', '/.dev.vars.example'
@@ -24,35 +26,20 @@ function isBlocked(pathname) {
 }
 
 function notFound() {
-  return new Response(JSON.stringify({ error: 'Not Found' }), {
-    status: 404,
-    headers: {
-      'Content-Type': 'application/json; charset=UTF-8',
-      'Cache-Control': 'no-store',
-      'Access-Control-Allow-Origin': '*'
-    }
-  });
+  return json({ error: 'Not Found' }, 404);
 }
 
-// ===== 静态资源（边缘缓存 + 首屏数据注入 + CSP）=====
-// Pages 高级模式下所有请求经 Worker 出，Cloudflare 不会自动缓存 Worker 响应，
-// 必须用 Cache API 显式写入边缘缓存（实测 HTML TTFB 0.8~1.9s → 命中后 ~50ms）
-function assetsTtl(pathname) {
-  if (pathname === '/' || pathname === '/index.html') return 60; // 含注入数据，短缓存
-  return 300;
-}
-
-// 首屏数据注入：把 KV 里的链接与设置写进 HTML，首访无需等 /api/links
-// （原逻辑 HTML 到达后必须等 API 才渲染，实测空窗 600~1300ms）
-async function injectBoot(html, env) {
+// 首屏数据注入：把存储里的链接与设置写进 HTML，首访无需等 /api/links
+// （否则 HTML 到达后必须等 API 才渲染，实测空窗 600~1300ms）
+// 走 getStore 而非直接读 env.NAV_LINKS：存储驱动由 shared/storage.js 统一探测，
+// 这里再直读会形成第二套数据通路，绑定名一变就静默失效。
+async function injectBoot(html, context) {
   let links = DEFAULT_LINKS;
   let settings = DEFAULT_SETTINGS;
   try {
-    if (env.NAV_LINKS) {
-      const [rawLinks, rawSettings] = await Promise.all([
-        env.NAV_LINKS.get('links'),
-        env.NAV_LINKS.get('settings')
-      ]);
+    const store = await getStore(context);
+    if (store) {
+      const [rawLinks, rawSettings] = await Promise.all([store.get('links'), store.get('settings')]);
       const parsedLinks = rawLinks ? JSON.parse(rawLinks) : null;
       const parsedSettings = rawSettings ? JSON.parse(rawSettings) : null;
       if (Array.isArray(parsedLinks)) links = parsedLinks;
@@ -72,16 +59,18 @@ async function injectBoot(html, env) {
     .replace('<head>', '<head>' + csp);
 }
 
+function assetsTtl(pathname) {
+  return (pathname === '/' || pathname === '/index.html') ? CACHE_TTL.page : CACHE_TTL.asset;
+}
+
 async function serveAsset(request, env, pathname, method) {
-  if (isBlocked(pathname)) return new Response('Not Found', { status: 404 });
+  if (isBlocked(pathname)) return notFound();
   const assets = resolveAssets(env);
-  if (!assets) return new Response('Not Found', { status: 404 });
+  if (!assets) return notFound();
   if (method !== 'GET') return assets.fetch(request);
 
-  const cache = caches.default;
-  const cacheKey = new Request(new URL(pathname, request.url).toString(), { method: 'GET' });
-
-  const hit = await cache.match(cacheKey);
+  const key = cacheKey(request.url);
+  const hit = await readCache(key);
   if (hit) return hit;
 
   const response = await assets.fetch(request);
@@ -90,14 +79,14 @@ async function serveAsset(request, env, pathname, method) {
   const isHtml = pathname === '/' || pathname === '/index.html';
   let body = response.body;
   if (isHtml && response.status === 200) {
-    body = await injectBoot(await response.text(), env);
+    body = await injectBoot(await response.text(), { request, env });
   }
 
   // ASSETS 响应头不可变，必须 new Response 包一层才能改
   const cached = new Response(body, response);
   cached.headers.set('Cache-Control', 'public, max-age=' + assetsTtl(pathname));
   if (isHtml) cached.headers.delete('Content-Length'); // 注入后长度变化
-  try { await cache.put(cacheKey, cached.clone()); } catch (e) { /* 缓存失败不影响响应 */ }
+  await storeCache(key, cached.clone());
   return cached;
 }
 
